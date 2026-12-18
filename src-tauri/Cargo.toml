@@ -26,6 +26,12 @@ tauri-plugin-dialog = "2"
 tauri-plugin-process = "2"
 tauri-plugin-log = "2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSURL"] }
+objc2-app-kit = { version = "0.3", features = ["NSPrintInfo", "NSPrintOperation"] }
+objc2-web-kit = { version = "0.3", features = ["objc2-app-kit", "objc2-core-foundation"] }
+
 # Rust 1.96 / macOS 27 (LLVM 22) emits mis-aligned LINKEDIT in stripped
 # proc-macro dylibs (rust-lang/rust#157750); disable strip for build scripts.
 [profile.release.build-override]

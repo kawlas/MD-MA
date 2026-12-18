@@ -16,8 +16,14 @@ const EN_KEYS: TranslationKey[] = [
   "app.toast.save_failed",
   "app.toast.new_document",
   "app.toast.copied_rich",
+  "app.toast.copied_selection",
   "app.toast.copied_plain",
   "app.toast.copy_failed",
+  "app.toast.pasted",
+  "app.toast.paste_failed",
+  "app.toast.copied_edit_hint",
+  "app.toast.preview_delete_failed",
+  "app.toast.select_text_to_delete",
   "app.toast.preview_needed",
   "app.toast.printing",
   "app.toast.font_reset",
@@ -37,6 +43,7 @@ const EN_KEYS: TranslationKey[] = [
   "toolbar.save",
   "toolbar.pdf",
   "toolbar.copy",
+  "toolbar.settings",
   "toolbar.focus",
   "toolbar.undo",
   "toolbar.redo",
@@ -49,11 +56,15 @@ const EN_KEYS: TranslationKey[] = [
   "preview.edit_hint_save",
   "preview.edit_hint_newline",
   "preview.click_to_edit",
+  "preview.double_click_edit",
   "settings.title",
   "settings.theme",
   "settings.font",
   "settings.density",
   "settings.display",
+  "settings.toolbar",
+  "settings.toolbar_icons_only",
+  "settings.toolbar_labels",
   "settings.focus_mode",
   "settings.custom_themes",
   "settings.font_size_down",
@@ -120,13 +131,13 @@ const EN_KEYS: TranslationKey[] = [
 
 describe("i18n", () => {
   it("returns English for 'en' locale", () => {
-    expect(t("en", "app.title")).toBe("MD MA");
+    expect(t("en", "app.title")).toBe("MDMA");
     expect(t("en", "toolbar.new")).toBe("New");
     expect(t("en", "preview.empty")).toContain("Start writing");
   });
 
   it("returns Polish for 'pl' locale", () => {
-    expect(t("pl", "app.title")).toBe("MD MA");
+    expect(t("pl", "app.title")).toBe("MDMA");
     expect(t("pl", "toolbar.new")).toBe("Nowy");
     expect(t("pl", "preview.empty")).toContain("Zacznij");
   });

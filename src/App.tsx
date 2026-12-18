@@ -5,6 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import Toolbar from "@/components/Toolbar";
 import CodeEditor from "@/components/CodeEditor";
 import Preview from "@/components/Preview";
+import PrintPreview from "@/components/PrintPreview";
 import TableOfContents from "@/components/TableOfContents";
 import StatusBar from "@/components/StatusBar";
 import CommandPalette from "@/components/CommandPalette";
@@ -37,6 +38,23 @@ import {
   parseBlocks,
 } from "@/types";
 import { useT } from "@/i18n";
+import { isTauri } from "@/utils/tauri";
+
+function normalizeFileName(input: string): string | null {
+  const slashIndex = Math.max(input.lastIndexOf("/"), input.lastIndexOf(String.fromCharCode(92)));
+  const base = slashIndex >= 0 ? input.slice(slashIndex + 1) : input;
+  const trimmed = base.trim();
+  if (!trimmed) return null;
+
+  const lower = trimmed.toLowerCase();
+  const known = new Set([".md", ".markdown", ".mdown", ".mkd", ".mkdn", ".mdwn", ".txt"]);
+  const dot = lower.lastIndexOf(".");
+  const ext = dot > 0 ? lower.slice(dot) : "";
+
+  if (known.has(ext)) return trimmed;
+  if (dot > 0) return `${trimmed.slice(0, dot)}.md`;
+  return `${trimmed}.md`;
+}
 
 function App() {
   const _t = useT();
@@ -84,6 +102,12 @@ function App() {
   const [themeEditorName, setThemeEditorName] = useState("");
   const [themeEditorJson, setThemeEditorJson] = useState("");
   const [showToc, setShowToc] = useState(false);
+  const [toolbarLabels, setToolbarLabels] = useState(() => {
+    return safeGetItem("md-editor-toolbar-labels") === "1";
+  });
+  useEffect(() => {
+    safeSetItem("md-editor-toolbar-labels", toolbarLabels ? "1" : "0");
+  }, [toolbarLabels]);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [splitRatio, setSplitRatio] = useState(() => {
     const saved = safeGetItem("md-editor-split-ratio");
@@ -136,6 +160,7 @@ function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
   const previewRef = useRef<HTMLDivElement>(null);
+  const lastEditorCopyRef = useRef<{ text: string; time: number }>({ text: "", time: 0 });
   const splitContainerRef = useRef<HTMLDivElement>(null);
   const dragCounterRef = useRef(0);
 
@@ -307,7 +332,7 @@ function App() {
 
   // File operations
   const handleOpenFile = useCallback(async () => {
-    if (typeof window !== "undefined" && "__TAURI__" in window) {
+    if (isTauri()) {
       try {
         const result = await invoke<{ path: string; filename: string; content: string | null }>("open_file");
         const content = result.content ?? "";
@@ -339,7 +364,7 @@ function App() {
         const content = ev.target?.result as string;
         // Invalidate backend document identity — this is a replacement document
         // imported via web file input, not a native-dialog open.
-        if (typeof window !== "undefined" && "__TAURI__" in window) {
+        if (isTauri()) {
           void invoke("clear_current_doc").catch(() => {});
         }
         setNativeDocPath(null);
@@ -352,12 +377,13 @@ function App() {
       reader.readAsText(file);
       e.target.value = "";
     },
-    [showToast, _t]);
+    [showToast, _t],
+  );
 
   const doNewFile = useCallback(() => {
     // Invalidate any backend-authorized document path — a new document
     // must not write back to the previously opened file.
-    if (typeof window !== "undefined" && "__TAURI__" in window) {
+    if (isTauri()) {
       void invoke("clear_current_doc").catch(() => {});
     }
     setNativeDocPath(null);
@@ -377,49 +403,72 @@ function App() {
     doNewFile();
   }, [isModified, markdown, doNewFile]);
 
-  // Save As — always shows a dialog (native or web download)
-  const handleSaveAs = useCallback(async (): Promise<boolean> => {
-    try {
-      if (typeof window !== "undefined" && "__TAURI__" in window) {
-        // Native Tauri save dialog — backend writes atomically and authorizes the path
-        const result = await invoke<{ path: string; filename: string; content: string | null }>("save_file_as", {
-          content: markdown,
-        });
-        setNativeDocPath(result.path); // Authorize this path for subsequent save_file
-        setFileName(result.filename);
-        setIsModified(false);
-        showToast(`${_t("app.toast.saved")}: ${result.filename}`);
-        return true;
-      } else {
-        // Web download fallback (existing implementation) — now uses isTxt from types
-        const suggested = fileName || "document.md";
-        const ext = fileName?.endsWith(".txt") ? ".txt" : ".md";
-        const mime = ext === ".txt" ? "text/plain" : "text/markdown";
-        const text = isTxt(suggested) ? stripMarkdown(markdown) : markdown;
-        const blob = new Blob([text], { type: `${mime};charset=utf-8` });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = suggested;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
-        setIsModified(false);
-        showToast(_t("app.toast.downloaded"));
-        return true;
+  // Save As — always shows a dialog (native or web download), optionally
+  // prefilled with a new filename (used by the editable filename field).
+  const saveAsWithName = useCallback(
+    async (suggested: string | null): Promise<boolean> => {
+      try {
+        if (isTauri()) {
+          // Native Tauri save dialog — backend writes atomically and authorizes the path
+          const result = await invoke<{ path: string; filename: string; content: string | null }>("save_file_as", {
+            content: markdown,
+            suggested_filename: suggested,
+          });
+          setNativeDocPath(result.path); // Authorize this path for subsequent save_file
+          setFileName(result.filename);
+          setIsModified(false);
+          showToast(`${_t("app.toast.saved")}: ${result.filename}`);
+          return true;
+        } else {
+          // Web download fallback (existing implementation) — now uses isTxt from types
+          const target = suggested || fileName || "document.md";
+          const ext = target.endsWith(".txt") ? ".txt" : ".md";
+          const mime = ext === ".txt" ? "text/plain" : "text/markdown";
+          const text = isTxt(target) ? stripMarkdown(markdown) : markdown;
+          const blob = new Blob([text], { type: `${mime};charset=utf-8` });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = target;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          URL.revokeObjectURL(url);
+          setIsModified(false);
+          showToast(_t("app.toast.downloaded"));
+          return true;
+        }
+      } catch {
+        showToast(_t("app.toast.save_cancelled"));
+        return false;
       }
-    } catch {
-      showToast(_t("app.toast.save_cancelled"));
-      return false;
-    }
-  }, [markdown, fileName, isTxt, stripMarkdown, showToast, _t]);
+    },
+    [markdown, fileName, isTxt, stripMarkdown, showToast, _t],
+  );
+
+  const handleSaveAs = useCallback(async (): Promise<boolean> => {
+    return saveAsWithName(fileName);
+  }, [saveAsWithName, fileName]);
+
+  // Rename by saving under the new name (native dialog is prefilled with it).
+  const handleRenameFile = useCallback(
+    async (newName: string): Promise<boolean> => {
+      const normalized = normalizeFileName(newName);
+      if (!normalized) {
+        showToast(_t("app.toast.save_failed"));
+        return false;
+      }
+      if (normalized === fileName) return true;
+      return saveAsWithName(normalized);
+    },
+    [fileName, saveAsWithName, showToast, _t],
+  );
 
   // Save to the current (authorized) document path. If none is open, fall
   // back to Save As. The nativeDocPath binding ensures we never write to a
   // stale backend path after New/import/drop — even if clear_current_doc races.
   const handleSave = useCallback(async (): Promise<boolean> => {
-    if (typeof window !== "undefined" && "__TAURI__" in window && nativeDocPath) {
+    if (isTauri() && nativeDocPath) {
       try {
         const result = await invoke<{ path: string; filename: string; content: string | null }>("save_file", {
           content: markdown,
@@ -462,11 +511,31 @@ function App() {
     }
   }, [handleSave, pendingAction, doNewFile, fileName]);
 
-  // Export PDF via print
-  const handleExportPdf = useCallback(() => {
-    showToast(_t("app.toast.printing"));
-    setTimeout(() => window.print(), 100);
-  }, [showToast]);
+  // Export PDF via native print-to-file (shows a save panel, writes a real PDF).
+  const handleExportPdf = useCallback(async (): Promise<void> => {
+    if (typeof document !== "undefined") document.body.classList.add("exporting-pdf");
+    try {
+      showToast(_t("app.toast.exporting_pdf"));
+      const path = await invoke<string>("export_pdf");
+      showToast(`${_t("app.toast.pdf_saved")}: ${path.split("/").pop()}`);
+    } catch (error) {
+      const message = typeof error === "string" ? error : String(error);
+      if (message.toLowerCase().includes("cancel")) return;
+      showToast(_t("app.toast.pdf_failed"));
+    } finally {
+      if (typeof document !== "undefined") document.body.classList.remove("exporting-pdf");
+    }
+  }, [showToast, _t]);
+
+  // Native print sheet (window.print() is a silent no-op in WKWebView).
+  const handlePrint = useCallback(async (): Promise<void> => {
+    try {
+      showToast(_t("app.toast.printing"));
+      await invoke<void>("print_webview");
+    } catch {
+      showToast(_t("app.toast.print_failed"));
+    }
+  }, [showToast, _t]);
 
   // Theme management
   const handleOpenThemeDialog = useCallback(() => {
@@ -561,36 +630,140 @@ function App() {
     setShowSettingsPanel(false);
   }, []);
 
-  // Copy rendered
-  const handleCopyRendered = useCallback(async () => {
-    const previewEl = previewRef.current;
-    if (!previewEl) {
-      showToast(_t("app.toast.preview_needed"));
-      return;
-    }
-
-    // The scrolling pane wraps the measured content box — copy the content only
-    const contentEl = (previewEl.querySelector(".md-preview") ?? previewEl) as HTMLElement;
-
+  // Clipboard helpers (selection or full preview)
+  const writeClipboard = useCallback(async (html: string, text: string) => {
     try {
-      const html = contentEl.innerHTML;
-      const text = contentEl.innerText;
       await navigator.clipboard.write([
         new ClipboardItem({
           "text/html": new Blob([html], { type: "text/html" }),
           "text/plain": new Blob([text], { type: "text/plain" }),
         }),
       ]);
-      showToast(_t("app.toast.copied_rich"));
+      return true;
     } catch {
       try {
-        await navigator.clipboard.writeText(previewEl.innerText);
-        showToast(_t("app.toast.copied_plain"));
+        await navigator.clipboard.writeText(text);
+        return true;
       } catch {
-        showToast(_t("app.toast.copy_failed"));
+        return false;
       }
     }
-  }, [showToast]);
+  }, []);
+
+  const getSelectionClipboard = useCallback(() => {
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed || !selection.toString()) return null;
+    const range = selection.getRangeAt(0);
+    const holder = document.createElement("div");
+    holder.appendChild(range.cloneContents());
+    return { html: holder.innerHTML, text: selection.toString() };
+  }, []);
+
+  const copySelectionToClipboard = useCallback(async () => {
+    const data = getSelectionClipboard();
+    if (!data) return false;
+    return writeClipboard(data.html, data.text);
+  }, [getSelectionClipboard, writeClipboard]);
+
+  const copySelectionAndNotify = useCallback(async () => {
+    const ok = await copySelectionToClipboard();
+    if (ok) showToast(_t("app.toast.copied_selection"));
+    return ok;
+  }, [copySelectionToClipboard, showToast, _t]);
+
+  const copyEditorSelection = useCallback(
+    async (notify: boolean) => {
+      const editor = editorRef.current;
+      if (!editor) return false;
+      const start = editor.selectionStart;
+      const end = editor.selectionEnd;
+      if (end <= start) return false;
+      const text = editor.value.slice(start, end);
+      const now = Date.now();
+      if (!notify && lastEditorCopyRef.current.text === text && now - lastEditorCopyRef.current.time < 1500) {
+        return true;
+      }
+      const ok = await writeClipboard(text, text);
+      if (ok) {
+        lastEditorCopyRef.current = { text, time: now };
+        if (notify) showToast(_t("app.toast.copied_selection"));
+      } else if (notify) {
+        showToast(_t("app.toast.copy_failed"));
+      }
+      return ok;
+    },
+    [writeClipboard, showToast, _t],
+  );
+
+  const copyPreviewToClipboard = useCallback(async () => {
+    const previewEl = previewRef.current;
+    if (!previewEl) return false;
+    const contentEl = (previewEl.querySelector(".md-preview") ?? previewEl) as HTMLElement;
+    return writeClipboard(contentEl.innerHTML, contentEl.innerText);
+  }, [writeClipboard]);
+
+  // Copy rendered — or the current selection if there is one
+  const handleCopyRendered = useCallback(async () => {
+    const selection = window.getSelection();
+    if (selection && !selection.isCollapsed && selection.toString()) {
+      const ok = await copySelectionToClipboard();
+      showToast(ok ? _t("app.toast.copied_rich") : _t("app.toast.copy_failed"));
+      return;
+    }
+
+    const previewEl = previewRef.current;
+    if (!previewEl) {
+      showToast(_t("app.toast.preview_needed"));
+      return;
+    }
+
+    const contentEl = (previewEl.querySelector(".md-preview") ?? previewEl) as HTMLElement;
+    const ok = await writeClipboard(contentEl.innerHTML, contentEl.innerText);
+    if (ok) showToast(_t("app.toast.copied_rich"));
+    else showToast(_t("app.toast.copy_failed"));
+  }, [copySelectionToClipboard, writeClipboard, showToast, _t]);
+
+  const handleEditFromPreview = useCallback(
+    (selectionText?: string) => {
+      setViewMode((current) => (current === "preview" ? "split" : current));
+      window.setTimeout(() => {
+        const editor = editorRef.current;
+        if (!editor) return;
+        editor.focus();
+        if (selectionText) {
+          const index = markdown.indexOf(selectionText);
+          if (index >= 0) {
+            editor.selectionStart = index;
+            editor.selectionEnd = index + selectionText.length;
+          }
+        }
+      }, 120);
+    },
+    [markdown],
+  );
+
+  // Mouse selection is copied immediately, without relying on Ctrl+C.
+  useEffect(() => {
+    const copySelection = async () => {
+      const selection = window.getSelection();
+      if (!selection || selection.isCollapsed || !selection.toString()) return;
+      const node = selection.anchorNode;
+      if (!node) return;
+      const inEditor = editorRef.current?.contains(node) ?? false;
+      const inPreview = previewRef.current?.contains(node) ?? false;
+      if (!inEditor && !inPreview) return;
+      await copySelectionAndNotify();
+    };
+    const onMouseUp = (e: MouseEvent) => {
+      if ((e.target as HTMLElement | null) === editorRef.current) {
+        void copyEditorSelection(true);
+        return;
+      }
+      void copySelection();
+    };
+    document.addEventListener("mouseup", onMouseUp);
+    return () => document.removeEventListener("mouseup", onMouseUp);
+  }, [copySelectionAndNotify, copyEditorSelection]);
 
   // Drag & drop
   const handleDragEnter = useCallback((e: React.DragEvent) => {
@@ -665,7 +838,7 @@ function App() {
       reader.onload = (ev) => {
         const content = ev.target?.result as string;
         // Invalidate backend document identity — dropped file replaces the document
-        if (typeof window !== "undefined" && "__TAURI__" in window) {
+        if (isTauri()) {
           void invoke("clear_current_doc").catch(() => {});
         }
         setNativeDocPath(null);
@@ -1028,6 +1201,121 @@ function App() {
     [pushHistory],
   );
 
+  const readClipboardText = useCallback(async () => {
+    if (isTauri()) {
+      try {
+        return await invoke<string>("read_clipboard");
+      } catch {
+        // Fall through to the web API.
+      }
+    }
+    try {
+      return await navigator.clipboard.readText();
+    } catch {
+      return "";
+    }
+  }, []);
+
+  const pasteIntoEditor = useCallback(
+    async (start?: number, end?: number) => {
+      const text = await readClipboardText();
+      if (!text) {
+        showToast(_t("app.toast.paste_failed"));
+        return false;
+      }
+      const editor = editorRef.current;
+      const insertStart = start ?? editor?.selectionStart ?? markdown.length;
+      const insertEnd = end ?? (start != null ? start : (editor?.selectionEnd ?? insertStart));
+      const newValue = markdown.slice(0, insertStart) + text + markdown.slice(insertEnd);
+      handleChange(newValue);
+      setViewMode("split");
+      requestAnimationFrame(() => {
+        const el = editorRef.current;
+        if (!el) return;
+        el.focus();
+        el.selectionStart = el.selectionEnd = insertStart + text.length;
+      });
+      showToast(_t("app.toast.pasted"));
+      return true;
+    },
+    [readClipboardText, markdown, handleChange, setViewMode, showToast, _t],
+  );
+
+  // Delete/cut a plain-text selection from the preview by editing the Markdown source.
+  const deletePreviewSelection = useCallback(
+    async (mode: "cut" | "delete") => {
+      const selection = window.getSelection();
+      if (!selection || selection.isCollapsed || !selection.toString()) return false;
+      const text = selection.toString();
+      const previewEl = previewRef.current?.querySelector(".md-preview");
+      if (previewEl) {
+        const selectionRange = selection.getRangeAt(0);
+        const fullRange = document.createRange();
+        fullRange.selectNodeContents(previewEl);
+        if (
+          selectionRange.compareBoundaryPoints(Range.START_TO_START, fullRange) <= 0 &&
+          selectionRange.compareBoundaryPoints(Range.END_TO_END, fullRange) >= 0
+        ) {
+          if (mode === "cut") {
+            const copied = await copySelectionToClipboard();
+            if (!copied) return false;
+          }
+          handleChange("");
+          setPreviewMarkdown("");
+          selection.removeAllRanges();
+          return true;
+        }
+      }
+      const anchorNode = selection.anchorNode;
+      const anchorEl = (
+        anchorNode instanceof Element ? anchorNode : (anchorNode?.parentElement ?? null)
+      ) as HTMLElement | null;
+      if (
+        !anchorEl ||
+        anchorEl.closest("pre, code, table, .callout") ||
+        !anchorEl.closest("p, li, h1, h2, h3, h4, h5, h6, blockquote")
+      ) {
+        showToast(_t("app.toast.preview_delete_failed"));
+        return false;
+      }
+
+      const index = markdown.indexOf(text);
+      if (index < 0 || markdown.indexOf(text, index + text.length) !== -1) {
+        showToast(_t("app.toast.preview_delete_failed"));
+        return false;
+      }
+
+      const left = index > 0 ? markdown[index - 1] : "";
+      const right = index + text.length < markdown.length ? markdown[index + text.length] : "";
+      if (/[*_~`[\]]/.test(left) || /[*_~`[\]]/.test(right)) {
+        showToast(_t("app.toast.preview_delete_failed"));
+        return false;
+      }
+
+      if (mode === "cut") {
+        const copied = await copySelectionToClipboard();
+        if (!copied) return false;
+      }
+
+      const newValue = markdown.slice(0, index) + markdown.slice(index + text.length);
+      handleChange(newValue);
+      setPreviewMarkdown(newValue);
+      selection.removeAllRanges();
+      return true;
+    },
+    [markdown, handleChange, copySelectionToClipboard, showToast, _t],
+  );
+
+  // Delete the current preview selection (single block, or the whole preview with Ctrl+A).
+  const handleDeleteSelection = useCallback(() => {
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed || !selection.toString()) {
+      showToast(_t("app.toast.select_text_to_delete"));
+      return;
+    }
+    void deletePreviewSelection("delete");
+  }, [deletePreviewSelection, showToast, _t]);
+
   // Image paste — insert as base64 markdown
   const handleImagePaste = useCallback(
     (dataUrl: string) => {
@@ -1113,13 +1401,28 @@ function App() {
     return () => {
       unlisten?.();
     };
-  }, [handleSave, handleSaveAs, handleOpenFile, handleNewFile, handleCopyRendered, handleExportPdf, handleUndo, handleRedo]);
+  }, [
+    handleSave,
+    handleSaveAs,
+    handleOpenFile,
+    handleNewFile,
+    handleCopyRendered,
+    handleExportPdf,
+    handlePrint,
+    handleUndo,
+    handleRedo,
+  ]);
 
   // Keyboard shortcuts
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
+      const target = e.target as HTMLElement | null;
+      const isOtherField =
+        target instanceof HTMLElement &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable) &&
+        target !== editorRef.current;
       if (mod && key === "s") {
         e.preventDefault();
         handleSave();
@@ -1140,9 +1443,14 @@ function App() {
         handleNewFile();
         return;
       }
+      if (mod && key === "p") {
+        e.preventDefault();
+        void handlePrint();
+        return;
+      }
       if (mod && e.shiftKey && key === "p") {
         e.preventDefault();
-        handleExportPdf();
+        void handleExportPdf();
         return;
       }
       if (mod && e.shiftKey && key === "z") {
@@ -1165,6 +1473,125 @@ function App() {
         handleCopyRendered();
         return;
       }
+      if (mod && key === "a") {
+        if (isOtherField) return;
+        // Copy immediately after the native/app selection, without a second Cmd+C.
+        const copyAfterSelect = () => {
+          window.setTimeout(() => {
+            const selection = window.getSelection();
+            if (selection && !selection.isCollapsed && selection.toString()) {
+              void copySelectionAndNotify();
+            }
+          }, 0);
+        };
+        if (target === editorRef.current) {
+          const editor = editorRef.current;
+          if (!editor) return;
+          const text = editor.value;
+          if (!text) return;
+          editor.setSelectionRange(0, text.length);
+          const holder = document.createElement("div");
+          holder.textContent = text;
+          void writeClipboard(holder.innerHTML, text).then((ok) => {
+            if (ok) showToast(_t("app.toast.copied_selection"));
+            else showToast(_t("app.toast.copy_failed"));
+          });
+          return;
+        }
+        const contentEl = (previewRef.current?.querySelector(".md-preview") ??
+          previewRef.current) as HTMLElement | null;
+        if (!contentEl) return;
+        e.preventDefault();
+        const range = document.createRange();
+        range.selectNodeContents(contentEl);
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        copyAfterSelect();
+        return;
+      }
+      if (mod && key === "c") {
+        if (isOtherField) return;
+        if (target === editorRef.current) {
+          const editor = editorRef.current;
+          if (!editor) return;
+          const start = editor.selectionStart;
+          const end = editor.selectionEnd;
+          if (end <= start) return;
+          const text = editor.value.slice(start, end);
+          const last = lastEditorCopyRef.current;
+          if (last.text === text && Date.now() - last.time < 1500) return;
+          e.preventDefault();
+          void writeClipboard(text, text).then((ok) => {
+            if (ok) {
+              lastEditorCopyRef.current = { text, time: Date.now() };
+              showToast(_t("app.toast.copied_selection"));
+            } else {
+              showToast(_t("app.toast.copy_failed"));
+            }
+          });
+          return;
+        }
+        const selection = window.getSelection();
+        if (selection && !selection.isCollapsed && selection.toString()) {
+          e.preventDefault();
+          void copySelectionToClipboard();
+          return;
+        }
+        if (previewRef.current) {
+          e.preventDefault();
+          void copyPreviewToClipboard().then((ok) => {
+            showToast(ok ? _t("app.toast.copied_rich") : _t("app.toast.copy_failed"));
+          });
+        }
+        return;
+      }
+      if (mod && key === "v") {
+        if (isOtherField) return;
+        const editor = editorRef.current;
+        if (target === editor) return; // native paste in the editor
+        const previewEl = previewRef.current;
+        if (!previewEl) return;
+        const selection = window.getSelection();
+        const inPreview =
+          previewEl.contains(target) ||
+          (selection?.anchorNode != null && previewEl.contains(selection.anchorNode)) ||
+          (selection?.focusNode != null && previewEl.contains(selection.focusNode));
+        if (!inPreview) return;
+        e.preventDefault();
+        const previewText = selection && !selection.isCollapsed ? selection.toString() : "";
+        let start = markdown.length;
+        let end = markdown.length;
+        if (previewText) {
+          const index = markdown.indexOf(previewText);
+          if (index >= 0 && markdown.indexOf(previewText, index + previewText.length) === -1) {
+            start = index;
+            end = index + previewText.length;
+          }
+        }
+        void pasteIntoEditor(start, end);
+        return;
+      }
+      if (mod && key === "x") {
+        if (isOtherField) return;
+        if (target === editorRef.current) return;
+        const selection = window.getSelection();
+        if (selection && !selection.isCollapsed && selection.toString()) {
+          e.preventDefault();
+          void deletePreviewSelection("cut");
+        }
+        return;
+      }
+      if (!mod && (key === "delete" || key === "backspace")) {
+        if (isOtherField) return;
+        if (target === editorRef.current) return;
+        const selection = window.getSelection();
+        if (selection && !selection.isCollapsed && selection.toString()) {
+          e.preventDefault();
+          void deletePreviewSelection("delete");
+        }
+        return;
+      }
       if (key === "f5") {
         e.preventDefault();
         setTheme((prev) => {
@@ -1177,11 +1604,42 @@ function App() {
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [handleSave, handleSaveAs, handleOpenFile, handleNewFile, handleCopyRendered, handleExportPdf, handleUndo, handleRedo]);
+  }, [
+    handleSave,
+    handleSaveAs,
+    handleOpenFile,
+    handleNewFile,
+    handleCopyRendered,
+    handleExportPdf,
+    handlePrint,
+    handleUndo,
+    handleRedo,
+    copySelectionAndNotify,
+    copyPreviewToClipboard,
+    deletePreviewSelection,
+    pasteIntoEditor,
+    writeClipboard,
+    showToast,
+    _t,
+    markdown,
+    copySelectionToClipboard,
+  ]);
+
+  const renderPreview = () => (
+    <>
+      <Preview
+        ref={previewRef}
+        markdown={previewMarkdown}
+        onScroll={onPreviewScroll}
+        onEditRequest={handleEditFromPreview}
+      />
+      <div className="preview-edit-hint">{_t("preview.double_click_edit")}</div>
+    </>
+  );
 
   return (
     <div
-      className="flex flex-col h-screen w-screen overflow-hidden"
+      className={`app-root flex flex-col h-screen w-screen overflow-hidden`}
       style={{
         ...themeVars,
         background: "var(--bg-primary)",
@@ -1201,16 +1659,28 @@ function App() {
         onChange={handleFileSelected}
       />
 
+      {/* Print/PDF render tree: always mounted, invisible on screen, visible only in print. */}
+      <div className="print-root" aria-hidden="true">
+        <PrintPreview markdown={previewMarkdown} />
+      </div>
+
       {/* Toolbar (hidden in focus mode except toggle button) */}
       <Toolbar
         viewMode={viewMode}
         setViewMode={setViewMode}
         theme={theme}
         setTheme={setTheme}
+        showLabels={toolbarLabels}
         onOpenFile={handleOpenFile}
         onCopyRendered={handleCopyRendered}
+        onDeleteSelection={handleDeleteSelection}
         onSave={handleSave}
-        onExportPdf={handleExportPdf}
+        onSaveAs={handleSaveAs}
+        onRenameFile={handleRenameFile}
+        onPrint={handlePrint}
+        onExportPdf={() => {
+          void handleExportPdf();
+        }}
         onNewFile={handleNewFile}
         showToc={showToc}
         setShowToc={setShowToc}
@@ -1269,7 +1739,7 @@ function App() {
 
         {viewMode === "preview" && (
           <div className="preview-pane flex-1 overflow-hidden" style={{ background: "var(--bg-primary)" }}>
-            <Preview ref={previewRef} markdown={previewMarkdown} onScroll={onPreviewScroll} />
+            {renderPreview()}
           </div>
         )}
 
@@ -1302,7 +1772,7 @@ function App() {
               className="preview-pane overflow-hidden"
               style={{ flex: `0 0 ${(1 - splitRatio) * 100}%`, background: "var(--bg-primary)" }}
             >
-              <Preview ref={previewRef} markdown={previewMarkdown} onScroll={onPreviewScroll} />
+              {renderPreview()}
             </div>
           </div>
         )}
@@ -1325,7 +1795,11 @@ function App() {
       )}
 
       {/* Toast */}
-      {toast && <div className={`toast ${toastExiting ? "toast-out" : ""}`}>{toast}</div>}
+      {toast && (
+        <div className={`toast ${toastExiting ? "toast-out" : ""}`} role="status" aria-live="polite" aria-atomic="true">
+          {toast}
+        </div>
+      )}
 
       {/* Theme dialog */}
       {showThemeDialog && (
@@ -1483,6 +1957,8 @@ function App() {
           customThemes={customThemes}
           fontSet={fontSet}
           setFontSet={setFontSet}
+          toolbarLabels={toolbarLabels}
+          setToolbarLabels={setToolbarLabels}
           isFocusMode={isFocusMode}
           setIsFocusMode={setIsFocusMode}
           onClose={handleCloseSettings}

@@ -1,4 +1,4 @@
-# MD MA — Agent Guide
+# MDMA — Agent Guide
 
 ## Stack
 
@@ -74,7 +74,7 @@ Reads happen on mount; writes happen via `useEffect` (content debounced 500 ms).
 
 | Menu | Items |
 |---|---|
-| **MD MA** | About MD MA, Hide MD MA (`Cmd+H`), Hide Others (`Cmd+Alt+H`), Show All, Quit (`Cmd+Q`) |
+| **MDMA** | About MDMA, Hide MDMA (`Cmd+H`), Hide Others (`Cmd+Alt+H`), Show All, Quit (`Cmd+Q`) |
 | **File** | New File (`Cmd+N`), Open File (`Cmd+O`), Save (`Cmd+S`), Save As (`Cmd+Shift+S`), Export PDF (`Cmd+Shift+P`), Copy as Rich Text (`Cmd+Shift+C`) |
 | **Edit** | Undo (`Cmd+Z`), Redo (`Cmd+Shift+Z`), Cut (`Cmd+X`), Copy (`Cmd+C`), Paste (`Cmd+V`), Select All (`Cmd+A`) |
 | **View** | Toggle Outline (`Cmd+Shift+T`), Toggle Focus Mode (`Cmd+Shift+F`) |

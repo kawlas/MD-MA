@@ -7,6 +7,8 @@ interface SettingsDialogProps {
   customThemes: Record<string, ThemeVars>;
   fontSet: FontSet;
   setFontSet: (fs: FontSet) => void;
+  toolbarLabels: boolean;
+  setToolbarLabels: (value: boolean | ((prev: boolean) => boolean)) => void;
   isFocusMode: boolean;
   setIsFocusMode: (v: boolean | ((prev: boolean) => boolean)) => void;
   onClose: () => void;
@@ -51,6 +53,8 @@ export default function SettingsDialog(props: SettingsDialogProps) {
     customThemes,
     fontSet,
     setFontSet,
+    toolbarLabels,
+    setToolbarLabels,
     isFocusMode,
     setIsFocusMode,
     onClose,
@@ -312,6 +316,33 @@ export default function SettingsDialog(props: SettingsDialogProps) {
           {isFocusMode ? "✓ " : ""}
           {_t("settings.focus_mode")}
         </button>
+        <div style={{ fontSize: 11, color: "var(--text-muted)", margin: "10px 0 4px" }}>
+          {_t("settings.toolbar")}
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button
+            className="toolbar-btn"
+            onClick={() => setToolbarLabels(false)}
+            style={{
+              background: !toolbarLabels ? "var(--accent)" : "var(--bg-secondary)",
+              color: !toolbarLabels ? "var(--accent-contrast)" : "var(--text-primary)",
+              borderColor: !toolbarLabels ? "var(--accent)" : "var(--border)",
+            }}
+          >
+            {_t("settings.toolbar_icons_only")}
+          </button>
+          <button
+            className="toolbar-btn"
+            onClick={() => setToolbarLabels(true)}
+            style={{
+              background: toolbarLabels ? "var(--accent)" : "var(--bg-secondary)",
+              color: toolbarLabels ? "var(--accent-contrast)" : "var(--text-primary)",
+              borderColor: toolbarLabels ? "var(--accent)" : "var(--border)",
+            }}
+          >
+            {_t("settings.toolbar_labels")}
+          </button>
+        </div>
       </div>
 
       {/* Language */}

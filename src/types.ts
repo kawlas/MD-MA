@@ -1141,7 +1141,7 @@ export function stripMarkdown(md: string): string {
   return text.trim();
 }
 
-export const SAMPLE_MARKDOWN = `# Welcome to MD MA
+export const SAMPLE_MARKDOWN = `# Welcome to MDMA
 
 A beautiful Markdown editor and viewer.
 

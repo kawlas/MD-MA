@@ -6,6 +6,13 @@ use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 
+#[cfg(target_os = "macos")]
+use objc2_app_kit::{NSPrintInfo, NSPrintOperation, NSPaperOrientation};
+#[cfg(target_os = "macos")]
+use objc2_foundation::{NSSize, NSString};
+#[cfg(target_os = "macos")]
+use objc2_web_kit::WKWebView;
+
 // ── Native file operations (Tauri commands) ──────────────────────
 //
 // Security model:
@@ -430,16 +437,37 @@ fn save_file(app: tauri::AppHandle, content: String) -> Result<SaveResponse, Str
 /// blocking API within an async command.
 /// See: https://docs.rs/tauri-plugin-dialog/latest/tauri_plugin_dialog/struct.FileDialogBuilder.html#method.blocking_save_file
 #[tauri::command]
-async fn save_file_as(app: tauri::AppHandle, content: String) -> Result<SaveResponse, String> {
+async fn save_file_as(
+    app: tauri::AppHandle,
+    content: String,
+    suggested_filename: Option<String>,
+) -> Result<SaveResponse, String> {
     // Resolve the dialog path off the main thread
     let app_for_dialog = app.clone();
     let path = tauri::async_runtime::spawn_blocking(move || {
-        app_for_dialog
+        let mut builder = app_for_dialog
             .dialog()
             .file()
             .add_filter("Markdown", &["md", "markdown", "mdown", "mkd", "mkdn", "mdwn"])
-            .add_filter("Plain Text", &["txt"])
-            .blocking_save_file()
+            .add_filter("Plain Text", &["txt"]);
+
+        // Start in the current document's folder when there is one, so a
+        // rename/save-as doesn't jump to an unrelated default directory.
+        if let Some(state) = app_for_dialog.try_state::<CurrentDoc>() {
+            if let Some(current) = state.path.lock().unwrap().clone() {
+                if let Some(dir) = current.parent() {
+                    builder = builder.set_directory(dir);
+                }
+            }
+        }
+
+        // Prefill the dialog with the name requested by the UI (e.g. after
+        // editing the filename field). The user can still change it.
+        if let Some(name) = suggested_filename.as_deref() {
+            builder = builder.set_file_name(name);
+        }
+
+        builder.blocking_save_file()
     })
     .await
     .map_err(|e| format!("Dialog thread error: {}", e))?;
@@ -484,11 +512,193 @@ fn clear_current_doc(app: tauri::AppHandle) {
     }
 }
 
+// ── Native print / PDF export (macOS) ───────────────────────────────
+//
+// `window.print()` is a silent no-op in WKWebView, so printing and PDF
+// export go through AppKit's NSPrintOperation directly.
+//
+// PDF export uses `PDFOperationWithView_insideRect_toPath_printInfo`, which
+// renders the webview (and its print CSS) straight to a file with no dialog.
+// Print uses the normal system print sheet via Tauri's `WebviewWindow::print`.
+
+#[cfg(target_os = "macos")]
+fn export_pdf_webview(wk: &WKWebView, path: &std::path::Path) -> Result<(), String> {
+    let print_info = NSPrintInfo::new();
+    print_info.setPaperSize(NSSize::new(595.0, 842.0)); // A4
+    print_info.setOrientation(NSPaperOrientation::Portrait);
+    print_info.setTopMargin(36.0);
+    print_info.setBottomMargin(36.0);
+    print_info.setLeftMargin(36.0);
+    print_info.setRightMargin(36.0);
+
+    let path_string = NSString::from_str(&path.to_string_lossy());
+    let rect = wk.frame();
+    let operation =
+        NSPrintOperation::PDFOperationWithView_insideRect_toPath_printInfo(
+            wk,
+            rect,
+            &path_string,
+            &print_info,
+        );
+    operation.setShowsPrintPanel(false);
+    operation.setShowsProgressPanel(false);
+
+    let window = wk
+        .window()
+        .ok_or_else(|| "WKWebView has no window".to_string())?;
+    unsafe {
+        operation.runOperationModalForWindow_delegate_didRunSelector_contextInfo(
+            &window,
+            None,
+            None,
+            std::ptr::null_mut(),
+        );
+    }
+
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > 0 => Ok(()),
+        _ => Err(format!(
+            "PDF export did not write a file to {}",
+            path.display()
+        )),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn print_webview_native(wk: &WKWebView) -> Result<(), String> {
+    let print_info = NSPrintInfo::new();
+    print_info.setPaperSize(NSSize::new(595.0, 842.0)); // A4
+    print_info.setOrientation(NSPaperOrientation::Portrait);
+    print_info.setTopMargin(36.0);
+    print_info.setBottomMargin(36.0);
+    print_info.setLeftMargin(36.0);
+    print_info.setRightMargin(36.0);
+
+    let operation = NSPrintOperation::printOperationWithView(wk);
+    operation.setPrintInfo(&print_info);
+    operation.setShowsPrintPanel(true);
+
+    let window = wk
+        .window()
+        .ok_or_else(|| "WKWebView has no window".to_string())?;
+    unsafe {
+        operation.runOperationModalForWindow_delegate_didRunSelector_contextInfo(
+            &window,
+            None,
+            None,
+            std::ptr::null_mut(),
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn print_webview(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let window = app
+            .get_webview_window("main")
+            .ok_or_else(|| "Main window not found".to_string())?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = window.with_webview(move |platform| {
+            let wk = unsafe { &*(platform.inner() as *const WKWebView) };
+            let _ = tx.send(print_webview_native(wk));
+        });
+        rx.recv()
+            .map_err(|_| "Print operation did not finish".to_string())?
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Err("Print is only supported on macOS".to_string())
+    }
+}
+
+#[tauri::command]
+async fn export_pdf(app: tauri::AppHandle) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let app_for_dialog = app.clone();
+        let picked = tauri::async_runtime::spawn_blocking(move || {
+            app_for_dialog
+                .dialog()
+                .file()
+                .add_filter("PDF", &["pdf"])
+                .blocking_save_file()
+        })
+        .await
+        .map_err(|e| format!("Dialog thread error: {e}"))?;
+
+        let Some(picked) = picked else {
+            return Err("Cancelled".to_string());
+        };
+        let mut path = picked
+            .into_path()
+            .map_err(|e| format!("Cannot convert path: {e}"))?;
+        if path.extension().and_then(|e| e.to_str()) != Some("pdf") {
+            path.set_extension("pdf");
+        }
+
+        let window = app
+            .get_webview_window("main")
+            .ok_or_else(|| "Main window not found".to_string())?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let export_path = path.clone();
+        let _ = window.with_webview(move |platform| {
+            let wk = unsafe { &*(platform.inner() as *const WKWebView) };
+            let _ = tx.send(export_pdf_webview(wk, &export_path));
+        });
+        rx.recv()
+            .map_err(|_| "Print operation did not finish".to_string())??;
+
+        return Ok(path.to_string_lossy().to_string());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Err("PDF export is only supported on macOS".to_string())
+    }
+}
+
+/// Read the system clipboard as plain text.
+///
+/// The Tauri webview's asynchronous clipboard read is not reliably permitted,
+/// so the frontend calls this command instead of navigator.clipboard.readText()
+/// when running inside Tauri. pbpaste is part of macOS and needs no dependency.
+#[tauri::command]
+fn read_clipboard() -> Result<String, String> {
+  #[cfg(target_os = "macos")]
+  {
+    let output = std::process::Command::new("pbpaste")
+      .output()
+      .map_err(|e| format!("Failed to run pbpaste: {e}"))?;
+    if !output.status.success() {
+      return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    String::from_utf8(output.stdout).map_err(|e| format!("Clipboard is not UTF-8: {e}"))
+  }
+  #[cfg(not(target_os = "macos"))]
+  {
+    Err("Clipboard reading is only supported on macOS".to_string())
+  }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(CurrentDoc::default())
-        .invoke_handler(tauri::generate_handler![open_file, save_file, save_file_as, clear_current_doc])
+        .invoke_handler(tauri::generate_handler![
+            open_file,
+            save_file,
+            save_file_as,
+            clear_current_doc,
+            print_webview,
+            export_pdf,
+            read_clipboard
+        ])
         .setup(|app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(
@@ -499,8 +709,8 @@ pub fn run() {
             }
 
             // App menu (macOS: first menu is the app-name menu)
-            let about = MenuItemBuilder::with_id("about", "About MD MA").build(app)?;
-            let hide = MenuItemBuilder::with_id("hide", "Hide MD MA")
+            let about = MenuItemBuilder::with_id("about", "About MDMA").build(app)?;
+            let hide = MenuItemBuilder::with_id("hide", "Hide MDMA")
                 .accelerator("CmdOrCtrl+H")
                 .build(app)?;
             let hide_others = MenuItemBuilder::with_id("hide_others", "Hide Others")
@@ -508,7 +718,7 @@ pub fn run() {
                 .build(app)?;
             let show_all = MenuItemBuilder::with_id("show_all", "Show All").build(app)?;
 
-            let app_menu = SubmenuBuilder::new(app, "MD MA")
+            let app_menu = SubmenuBuilder::new(app, "MDMA")
                 .item(&about)
                 .separator()
                 .item(&hide)
@@ -528,6 +738,9 @@ pub fn run() {
             let save = MenuItemBuilder::with_id("save", "Save")
                 .accelerator("CmdOrCtrl+S")
                 .build(app)?;
+            let print_item = MenuItemBuilder::with_id("print_pdf", "Print...")
+                .accelerator("CmdOrCtrl+P")
+                .build(app)?;
             let save_as = MenuItemBuilder::with_id("save_as", "Save As...")
                 .accelerator("CmdOrCtrl+Shift+S")
                 .build(app)?;
@@ -542,6 +755,7 @@ pub fn run() {
                 .item(&new_file)
                 .item(&open_file)
                 .item(&save)
+                .item(&print_item)
                 .item(&save_as)
                 .separator()
                 .item(&export_pdf)
@@ -607,7 +821,7 @@ pub fn run() {
             app.on_menu_event(move |app_handle, event| {
                 let id = event.id().0.clone();
                 match id.as_str() {
-                    "new_file" | "open_file" | "save" | "save_as"
+                    "new_file" | "open_file" | "save" | "save_as" | "print_pdf"
                     | "export_pdf" | "copy_rtf"
                     | "undo" | "redo"
                     | "toggle_toc" | "toggle_focus"
